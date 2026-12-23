@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -299,24 +300,27 @@ int main(int argc, char* argv[])
              << (options.device == Device::CPU ? "cpu" : "cuda") << "\n";
 
         cout << "dataset_test=" << filesystem::absolute(argv[2]).string() << "\n" << flush;
-        TabularDataset dataset(argv[2], ",", false, false);
+        optional<TabularDataset> dataset(in_place, argv[2], ",", false, false);
 
         // Only the per-batch gather variant below reads the resident split.
         const bool per_batch_gather = options.device == Device::CUDA
                                       && getenv("OPENNN_DENSE_INFER_GATHER") != nullptr;
 
         if (per_batch_gather)
-            dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+            dataset->set_storage_mode(Dataset::StorageMode::GPUPersistantData);
 
-        dataset.set_sample_roles("Testing");
+        dataset->set_sample_roles("Testing");
 
         if (per_batch_gather)
-            dataset.enable_device_residency();
+            dataset->enable_device_residency();
 
-        const MatrixR& data = dataset.get_data();
-        const Index samples = dataset.get_samples_number();
-        const Index inputs_number = dataset.get_input_shape()[0];
-        const MatrixR inputs = data.leftCols(inputs_number);
+        const Index samples = dataset->get_samples_number();
+        const Index inputs_number = dataset->get_input_shape()[0];
+        const MatrixR inputs = dataset->get_data().leftCols(inputs_number);
+
+        // Every CPU batch is a view into `inputs`, so from here the dataset would
+        // only hold the split a second time.
+        if (options.device == Device::CPU) dataset.reset();
 
         auto network = build(Shape{inputs_number}, Shape{1}, options);
         cout << "parameters=" << network->get_parameters_number() << "\n" << flush;
@@ -354,11 +358,12 @@ int main(int argc, char* argv[])
                                && (per_batch_gather || getenv("OPENNN_DENSE_INFER_GRAPH") != nullptr);
             forward_propagation.set_cuda_graph(graph);
 
-            Batch device_batch(batch, &dataset, network->get_config());
+            optional<Batch> device_batch;
+            if (!on_cpu) device_batch.emplace(batch, &*dataset, network->get_config());
             vector<Index> indices(size_t(batch), Index(0));
 
             const Type input_type = on_cpu ? Type::FP32
-                                           : device_batch.get_inputs().front().get_type();
+                                           : device_batch->get_inputs().front().get_type();
             const Index row_bytes = inputs_number * type_bytes(input_type);
             Buffer resident(Device::CUDA);
 
@@ -366,17 +371,17 @@ int main(int argc, char* argv[])
             if (!on_cpu)
             {
                 iota(indices.begin(), indices.end(), Index(0));
-                device_batch.fill(indices, dataset.get_feature_selection(),
-                                  FillMode::Inference);
-                device_batch.upload_to_device_batch_async(device_batch,
-                                                          device::get_compute_stream());
+                device_batch->fill(indices, dataset->get_feature_selection(),
+                                   FillMode::Inference);
+                device_batch->upload_to_device_batch_async(*device_batch,
+                                                           device::get_compute_stream());
                 // Deploy the parameters for inference before the warm-up: the
                 // forward pass reads the bf16 mirror, so the fp32 master is
                 // released rather than kept resident beside it -- the
                 // footprint the PyTorch driver reaches with
                 // model.to(torch.bfloat16).
                 network->upload_parameters_bf16_inference();
-                network->calculate_outputs_resident(device_batch.get_inputs(),
+                network->calculate_outputs_resident(device_batch->get_inputs(),
                                                     forward_propagation, true);
             }
 
@@ -418,15 +423,15 @@ int main(int argc, char* argv[])
                     if (per_batch_gather)
                     {
                         // The CPU is about to reuse the previous upload's pinned index buffer.
-                        device_batch.wait_h2d_complete();
+                        device_batch->wait_h2d_complete();
                         for (Index k = 0; k < batch; ++k) indices[size_t(k)] = i + k;
-                        device_batch.fill(indices, dataset.get_feature_selection(),
-                                          FillMode::Inference);
+                        device_batch->fill(indices, dataset->get_feature_selection(),
+                                           FillMode::Inference);
                         // On the compute stream, so the gather orders after
                         // the previous forward pass that reads the same buffer.
-                        device_batch.upload_to_device_batch_async(device_batch,
-                                                                  device::get_compute_stream());
-                        network->calculate_outputs_resident(device_batch.get_inputs(),
+                        device_batch->upload_to_device_batch_async(*device_batch,
+                                                                   device::get_compute_stream());
+                        network->calculate_outputs_resident(device_batch->get_inputs(),
                                                            forward_propagation, false);
                     }
                     else
@@ -436,7 +441,7 @@ int main(int argc, char* argv[])
                         if (graph)
                         {
                             // Copy the next slice into the graph's fixed input on its own stream.
-                            const auto& fixed_inputs = device_batch.get_inputs();
+                            const auto& fixed_inputs = device_batch->get_inputs();
                             device::copy_async(fixed_inputs.front().get_data(), view.get_data(),
                                                batch * row_bytes, device::CopyKind::DeviceToDevice,
                                                device::get_compute_stream());
